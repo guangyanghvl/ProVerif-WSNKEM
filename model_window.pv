@@ -1,0 +1,157 @@
+(* ------------------------------------------------------------------------- *)
+(* WSNKEM: symbolic (Dolev-Yao) model of the full handshake of Fig. 1.        *)
+(* Node N: knows K_N (pre-shared, 256 bit) and pk_C. No ML-KEM secret key.    *)
+(* CH C : sk_C, registry id_N -> K_N, one ephemeral key pair (pk_E, sk_E) for *)
+(*        the period (single period j modelled).                             *)
+(*   ADV : C -> all  (id_C, j, pk_E)                  [unauthenticated]       *)
+(*   M1  : N -> C    j, n_N, id_N, ct_C, ct_E        [id_N in clear]          *)
+(*   M2  : C -> N    n_C, tag_C                                              *)
+(*   M3  : N -> C    tag_N                                                   *)
+(* Key schedule as in Fig. 1:                                                *)
+(*   s1 = Extract(0, ss_C)   d1 = Expand(s1,"derived")                       *)
+(*   s2 = Extract(d1, ss_E)  d2 = Expand(s2,"derived")  ms = Extract(d2,K_N) *)
+(*   th1 = H(id_C,j,pk_E,n_N,ct_C,ct_E)  th2 = H(th1,id_N,n_C)               *)
+(*   tag_C = MAC(Expand(ms,"c conf"),th2)  th3 = H(th2,tag_C)                *)
+(*   tag_N = MAC(Expand(ms,"n conf"),th3)  k = Expand(ms,("traffic",th3))    *)
+(* C installs k only after tag_N verifies (event CHAccept), N after tag_C.   *)
+(* NOT modelled: resumption, per-period erasure by C itself (leaks of sk_E   *)
+(* are scenario-controlled), several periods, link-layer details, DoS.       *)
+(* ------------------------------------------------------------------------- *)
+
+free c: channel.
+
+type skey.
+type pkey.
+type key.
+type nonce.
+type id.
+type seed.
+type ciphertext.
+
+(* ---- ideal KEM (ML-KEM), implicit rejection, secret bound to recipient key ---- *)
+fun kpk(skey): pkey.
+fun enc_ct(pkey, seed): ciphertext.
+fun enc_ss(pkey, seed): key.
+fun dec(skey, ciphertext): key.
+equation forall sk: skey, r: seed; dec(sk, enc_ct(kpk(sk), r)) = enc_ss(kpk(sk), r).
+
+(* ---- symmetric part ---- *)
+const zero: key.
+fun extract(key, key): key.          (* HKDF.Extract(salt, IKM) *)
+fun hexp(key, bitstring): key.     (* HKDF.Expand(PRK, label [, context]) *)
+fun mac(key, bitstring): bitstring.
+fun hash(bitstring): bitstring.
+fun pkb(pkey): bitstring [data].
+
+const lblDer: bitstring.
+const lblCconf: bitstring.
+const lblNconf: bitstring.
+const lblTraf: bitstring.
+
+(* secrecy markers: a finished session sends a private marker under its key *)
+fun senc(bitstring, key): bitstring.
+reduc forall m: bitstring, k: key; sdec(senc(m, k), k) = m.
+free sNode: bitstring [private].
+free sCH: bitstring [private].
+
+(* ---- identities, period, registry ---- *)
+free idC: id.
+free idA: id.          (* honest node *)
+free idX: id.          (* captured node: K_X is public in every scenario *)
+const jcur: bitstring.
+const hon: bitstring.
+const cor: bitstring.
+table reg(id, key, bitstring).
+
+(* ---- events ---- *)
+event CHSent(id, id, bitstring, key).               (* C sent M2: id_N, id_C, th3, k *)
+event NodeAccept(id, id, bitstring, key).           (* N verified tag_C *)
+event CHAccept(id, id, bitstring, bitstring, key).  (* C verified tag_N; flag hon/cor *)
+event NodeHonDone(id).
+
+(* Q1: C -> N authentication (injective agreement) for the HONEST node idA *)
+query c2: id, t: bitstring, k: key;
+  inj-event(NodeAccept(idA, c2, t, k)) ==> inj-event(CHSent(idA, c2, t, k)).
+(* Q1x: same for ANY node, i.e. including the captured node X (K_X public).
+   Where sk_C is also known (chcomp, both) X's sessions are lost by definition. *)
+query i: id, c2: id, t: bitstring, k: key;
+  inj-event(NodeAccept(i, c2, t, k)) ==> inj-event(CHSent(i, c2, t, k)).
+(* Q2: N -> C authentication for the honest node *)
+query i: id, c2: id, t: bitstring, k: key;
+  inj-event(CHAccept(i, c2, t, hon, k)) ==> inj-event(NodeAccept(i, c2, t, k)).
+(* Q3, Q4: session-key secrecy at N and at C (C side only for the honest node) *)
+query attacker(sNode).
+query attacker(sCH).
+(* sanity: these must come out FALSE (= the events are reachable) *)
+query i: id, c2: id, t: bitstring, k: key; event(NodeAccept(i, c2, t, k)).
+query i: id, c2: id, t: bitstring, k: key; event(CHSent(i, c2, t, k)).
+query i: id, c2: id, t: bitstring, k: key; event(CHAccept(i, c2, t, hon, k)).
+query i: id; event(NodeHonDone(i)).
+
+let Node(idN: id, kN: key, idCh: id, pkC: pkey) =
+  in(c, (=idCh, jj: bitstring, pkEx: pkey));                       (* ADV, attacker-controlled *)
+  new nN: nonce;
+  new rC: seed;
+  new rE: seed;
+  let ctC = enc_ct(pkC, rC) in
+  let ssC = enc_ss(pkC, rC) in
+  let ctE = enc_ct(pkEx, rE) in
+  let ssE = enc_ss(pkEx, rE) in
+  let s1 = extract(zero, ssC) in
+  let d1 = hexp(s1, lblDer) in
+  let s2 = extract(d1, ssE) in
+  let th1 = hash((idCh, jj, pkb(pkEx), nN, ctC, ctE)) in
+  out(c, (jj, nN, idN, ctC, ctE));                                  (* M1 *)
+  in(c, (nC: nonce, tagC: bitstring));                              (* M2 *)
+  let d2 = hexp(s2, lblDer) in
+  let ms = extract(d2, kN) in
+  let th2 = hash((th1, idN, nC)) in
+  if tagC = mac(hexp(ms, lblCconf), th2) then
+  (
+    let th3 = hash((th2, tagC)) in
+    let tagN = mac(hexp(ms, lblNconf), th3) in
+    let k = hexp(ms, (lblTraf, th3)) in
+    event NodeAccept(idN, idCh, th3, k);
+    out(c, tagN);                                                   (* M3 *)
+    if idN <> idX then (event NodeHonDone(idN); out(c, senc(sNode, k)))
+  ).
+
+let CH(idCh: id, skC: skey, skE: skey) =
+  in(c, (jj: bitstring, nN: nonce, idN: id, ctC: ciphertext, ctE: ciphertext));  (* M1 *)
+  if jj = jcur then
+  get reg(=idN, kN, fl) in
+  let ssC = dec(skC, ctC) in
+  let ssE = dec(skE, ctE) in
+  let s1 = extract(zero, ssC) in
+  let d1 = hexp(s1, lblDer) in
+  let s2 = extract(d1, ssE) in
+  let th1 = hash((idCh, jj, pkb(kpk(skE)), nN, ctC, ctE)) in
+  new nC: nonce;
+  let d2 = hexp(s2, lblDer) in
+  let ms = extract(d2, kN) in
+  let th2 = hash((th1, idN, nC)) in
+  let tagC = mac(hexp(ms, lblCconf), th2) in
+  let th3 = hash((th2, tagC)) in
+  let k = hexp(ms, (lblTraf, th3)) in
+  event CHSent(idN, idCh, th3, k);
+  out(c, (nC, tagC));                                               (* M2 *)
+  in(c, tagN: bitstring);                                           (* M3 *)
+  if tagN = mac(hexp(ms, lblNconf), th3) then
+  (
+    event CHAccept(idN, idCh, th3, fl, k);                          (* k installed only now *)
+    if fl = hon then out(c, senc(sCH, k))
+  ).
+(* Scenario window *)
+process
+  new skC: skey; new skE: skey; new KA: key; new KX: key;
+  out(c, kpk(skC));
+  out(c, KX);                                   (* captured node X: K_X public in every scenario *)
+  out(c, (idC, jcur, kpk(skE)));                (* honest ADV; attacker may also forge ADVs *)
+
+  insert reg(idA, KA, hon);
+  insert reg(idX, KX, cor);
+  ( !Node(idA, KA, idC, kpk(skC))
+  | !Node(idX, KX, idC, kpk(skC))
+  | !CH(idC, skC, skE)
+  | ( phase 1; out(c, skC); out(c, KA); out(c, skE) )   (* sk_E not yet erased *)
+  )

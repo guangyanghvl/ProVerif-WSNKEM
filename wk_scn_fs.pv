@@ -1,0 +1,14 @@
+(* Scenario fs *)
+process
+  new skC: skey; new skE: skey; new KA: key; new KX: key;
+  out(c, kpk(skC));
+  out(c, KX);                                   (* captured node X: K_X public in every scenario *)
+  out(c, (idC, jcur, kpk(skE)));                (* honest ADV; attacker may also forge ADVs *)
+
+  insert reg(idA, KA, hon);
+  insert reg(idX, KX, cor);
+  ( !Node(idA, KA, idC, kpk(skC))
+  | !Node(idX, KX, idC, kpk(skC))
+  | !CH(idC, skC, skE)
+  | ( phase 1; out(c, skC); out(c, KA) )       (* after the sessions; sk_E erased *)
+  )
